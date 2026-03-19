@@ -1,6 +1,8 @@
 import serial
 import binascii
 import struct
+import glob
+import gpiod
 
 DEVICE_TYPE_IG60 = 'IG60'
 
@@ -43,12 +45,24 @@ ERROR_REGISTER_DEVICE = 'process_command_register_device: {}\n'
 ERROR_ERASE_BLOCKS = 'process_command_erase_blocks: {}\n'
 ERROR_WRITE_BLOCKS = 'process_command_write_blocks: {}\n'
 
-GPIO_BASE_PATH = '/sys/devices/platform/gpio/'
-GPIO_CARD_NRESET = 'card_nreset'
-GPIO_BT_BOOT_MODE = 'bt_boot_mode'
+# libgpiod v2 GPIO configuration
+GPIO_CONSUMER = 'uwf_processor'
+GPIO_CARD_NRESET = 'card_nreset'  # GPIO line name for card reset
+GPIO_BT_BOOT_MODE = 'bt_boot_mode'  # GPIO line name for BT boot mode
 
 BT_BOOTLOADER_MODE = 0
 BT_FIRMWARE_MODE = 1
+
+def _find_line(name):
+	"""Find a GPIO line by name across all chips, returning (chip_path, offset)."""
+	for path in sorted(glob.glob('/dev/gpiochip*')):
+		try:
+			with gpiod.Chip(path) as chip:
+				offset = chip.line_offset_from_id(name)
+				return path, offset
+		except OSError:
+			continue
+	raise FileNotFoundError(f'GPIO line not found: {name}')
 
 FUP_OPTION_CURRENT_WRITE_LEN_BYTES = 0x0002
 FUP_OPTION_CURRENT_BAUDRATE = 0x0005
@@ -102,18 +116,26 @@ class UwfProcessor():
 		self.ser.write(data)
 		return self.ser.read(resp_size)
 
-	def port_close(self):
-		self.ser.close()
-
 	def set_gpio_value(self, gpio_name, value):
-		with open(GPIO_BASE_PATH + gpio_name + '/value', 'w') as f:
-			f.write('%d' % int(value))
+		"""
+		Set GPIO value using libgpiod v2 API
+		
+		Args:
+			gpio_name: GPIO line name string
+			value: 0 or 1
+		"""
+		chip_path, offset = _find_line(gpio_name)
+		with gpiod.request_lines(chip_path, consumer=GPIO_CONSUMER,
+				config={offset: gpiod.LineSettings(
+					direction=gpiod.line.Direction.OUTPUT)}) as req:
+			req.set_value(offset,
+				gpiod.line.Value.ACTIVE if value else gpiod.line.Value.INACTIVE)
 
 	def enter_bootloader(self):
 		self.set_gpio_value(GPIO_BT_BOOT_MODE, BT_BOOTLOADER_MODE)
 		self.set_gpio_value(GPIO_CARD_NRESET, 0)
 		self.set_gpio_value(GPIO_CARD_NRESET, 1)
-                # Clear the serial line before starting
+		# Clear the serial line before starting
 		self.ser.readline()
 		return True
 
@@ -140,7 +162,7 @@ class UwfProcessor():
 			self.enhanced_mode = True
 			self.write_block_size = 8192
 			self.process_setting_set(FUP_OPTION_CURRENT_BAUDRATE, 0xa)
-			self.port_close()
+			self.ser.close()
 			self.ser = serial.Serial(self.port, 1000000, timeout=SERIAL_TIMEOUT_SEC)
 			self.process_setting_set(FUP_OPTION_CURRENT_WRITE_LEN_BYTES, 0x2)
 		else:
